@@ -403,9 +403,9 @@ export function fetch(config) {
   // the caller (boot probe) can still refresh. Must not reach the RSAA action.
   const { silent, ...rsaaConfig } = config;
 
-  // The token stored from getCsrfToken is the one bound to this session. A csrftoken
-  // cookie may belong to another application on the same host (cookies ignore the
-  // port), so it is read only when nothing is stored.
+  // Storage holds only a token the server issued through getCsrfToken. The csrftoken
+  // cookie, which another application on the same host may set (cookies ignore the
+  // port), is read live on each request and only when nothing is stored.
   const csrfToken = getLocalStorage("csrfToken") ?? getCsrfToken();
 
   return async (dispatch, getState) => {
@@ -614,7 +614,11 @@ export function login(credentials) {
   };
 }
 
-export function fetchCsrfToken(jwtToken) {
+/**
+ * Asks the server for the CSRF token bound to the session. `failureType` is the action a
+ * non-2xx answer dispatches; the default, CORE_AUTH_ERR, signs the user out.
+ */
+export function fetchCsrfToken(jwtToken, failureType = "CORE_AUTH_ERR") {
   return async (dispatch) => {
     const csrfQuery = `mutation {
       getCsrfToken {
@@ -626,7 +630,7 @@ export function fetchCsrfToken(jwtToken) {
       graphqlMutation(
         csrfQuery,
         {},
-        ["CORE_AUTH_CSRTOKEN_REQ", "CORE_AUTH_CSRTOKEN_RESP", "CORE_AUTH_ERR"],
+        ["CORE_AUTH_CSRTOKEN_REQ", "CORE_AUTH_CSRTOKEN_RESP", failureType],
         {},
         false,
         // Without a JWT the session cookie authenticates the request.
@@ -682,10 +686,10 @@ export function initialize() {
       dispatch({ type: "CORE_AUTH_LOGOUT" });
     } else if (!session?.error && !getLocalStorage("csrfToken")) {
       // A session opened outside the login form, e.g. by a Django admin login, has no
-      // stored token: ask the server for the one bound to the session. The csrftoken
-      // cookie, which another application on the same host may have set, is mirrored
-      // only when the server issues none.
-      const csrfToken = (await dispatch(fetchCsrfToken()))?.payload?.data?.getCsrfToken?.csrfToken ?? getCsrfToken();
+      // stored token: ask the server for the one bound to the session. A failed request
+      // leaves the user signed in and stores nothing, so fetch() keeps reading the cookie.
+      const response = await dispatch(fetchCsrfToken(undefined, "CORE_AUTH_CSRTOKEN_ERR"));
+      const csrfToken = response?.payload?.data?.getCsrfToken?.csrfToken;
       if (csrfToken) {
         setLocalStorage("csrfToken", csrfToken);
       }
