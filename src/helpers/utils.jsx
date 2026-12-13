@@ -311,10 +311,9 @@ export const handleBootLogout = () => {
 /**
  * Logs out, then wipes the local storage.
  *
- * The order matters: the request headers fall back on the stored csrfToken when
- * the csrftoken cookie is unreadable, so clearing storage first would strip the
- * logout request of its own CSRF token. Storage is wiped in `finally` so a
- * failing request still leaves nothing behind.
+ * The order matters: the request headers carry the stored csrfToken, so clearing
+ * storage first would strip the logout request of its own CSRF token. Storage is
+ * wiped in `finally` so a failing request still leaves nothing behind.
  *
  * Resolves to true when the server confirmed the logout.
  */

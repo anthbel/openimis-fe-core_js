@@ -403,9 +403,10 @@ export function fetch(config) {
   // the caller (boot probe) can still refresh. Must not reach the RSAA action.
   const { silent, ...rsaaConfig } = config;
 
-  // Prefer the live cookie (Django rotates it on login; a stale stored value fails
-  // CSRF); fall back to storage when there is no cookie (prod session-based CSRF).
-  const csrfToken = getCsrfToken() ?? getLocalStorage("csrfToken");
+  // The token stored from getCsrfToken is the one bound to this session. A csrftoken
+  // cookie may belong to another application on the same host (cookies ignore the
+  // port), so it is read only when nothing is stored.
+  const csrfToken = getLocalStorage("csrfToken") ?? getCsrfToken();
 
   return async (dispatch, getState) => {
     const state = getState();
@@ -680,10 +681,11 @@ export function initialize() {
       await clearExpiredSession();
       dispatch({ type: "CORE_AUTH_LOGOUT" });
     } else if (!session?.error && !getLocalStorage("csrfToken")) {
-      // Mirror the csrftoken cookie so later requests send a matching X-CSRFToken. With
-      // CSRF_USE_SESSIONS (prod) there is no such cookie: a session opened outside /front,
-      // e.g. by a Django admin login, has to ask the server for its token.
-      const csrfToken = getCsrfToken() ?? (await dispatch(fetchCsrfToken()))?.payload?.data?.getCsrfToken?.csrfToken;
+      // A session opened outside the login form, e.g. by a Django admin login, has no
+      // stored token: ask the server for the one bound to the session. The csrftoken
+      // cookie, which another application on the same host may have set, is mirrored
+      // only when the server issues none.
+      const csrfToken = (await dispatch(fetchCsrfToken()))?.payload?.data?.getCsrfToken?.csrfToken ?? getCsrfToken();
       if (csrfToken) {
         setLocalStorage("csrfToken", csrfToken);
       }
