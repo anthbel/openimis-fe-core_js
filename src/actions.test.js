@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { RSAA } from "redux-api-middleware";
+import { ApiError, RSAA } from "redux-api-middleware";
 import { applyMiddleware, createStore } from "redux";
 
-import { graphqlMutation, initialize } from "./actions";
-import { getLocalStorage } from "./helpers/useLocalStorage";
+import { graphql, graphqlMutation, initialize, login } from "./actions";
+import { getLocalStorage, setLocalStorage } from "./helpers/useLocalStorage";
 import reducer from "./reducer";
 
 /** redux-thunk is an assembly dependency; the two lines it contributes are cheaper to inline. */
@@ -170,30 +170,43 @@ describe("graphqlMutation", () => {
 });
 
 describe("initialize", () => {
+  const ISSUED = { status: 200, body: { data: { getCsrfToken: { csrfToken: "session-token" } } } };
+  // What a GraphQL server answers for a mutation its schema does not define.
+  const NOT_OFFERED = {
+    status: 400,
+    body: { errors: [{ message: 'Cannot query field "getCsrfToken" on type "Mutation".' }] },
+  };
+
   /**
    * Answers the boot requests as a backend with a live session would: the current user over
-   * REST, and a CSRF token from getCsrfToken. Records each request's endpoint, body and headers.
+   * REST, and `csrfReply` to getCsrfToken. A non-2xx reply goes through the failure type with
+   * an ApiError, as redux-api-middleware does. Records each request's endpoint, body and headers.
    */
-  const bootMock = (requests) => () => (next) => (action) => {
+  const bootMock = (requests, csrfReply) => () => (next) => (action) => {
     const rsaa = action[RSAA];
     if (!rsaa) return next(action);
     const query = rsaa.body ? JSON.parse(rsaa.body).query : null;
     requests.push({ endpoint: rsaa.endpoint, query, headers: rsaa.headers });
-    const [req, resp] = rsaa.types;
+    const [req, resp, fail] = rsaa.types;
     next({ type: req.type ?? req, meta: req.meta });
-    const payload = query?.includes("getCsrfToken")
-      ? { data: { getCsrfToken: { csrfToken: "session-token" } } }
-      : { id: 1, i_user: { id: 1, rights: [] } };
-    const success = { type: resp.type ?? resp, payload, meta: resp.meta };
-    next(success);
-    return Promise.resolve(success);
+    let result;
+    if (!query?.includes("getCsrfToken")) {
+      result = { type: resp.type ?? resp, payload: { id: 1, i_user: { id: 1, rights: [] } }, meta: resp.meta };
+    } else if (csrfReply.status < 300) {
+      result = { type: resp.type ?? resp, payload: csrfReply.body, meta: resp.meta };
+    } else {
+      const payload = new ApiError(csrfReply.status, "Bad Request", csrfReply.body);
+      result = { type: fail.type ?? fail, payload, error: true, meta: fail.meta };
+    }
+    next(result);
+    return Promise.resolve(result);
   };
 
-  const boot = async () => {
+  const boot = async (csrfReply = ISSUED) => {
     const requests = [];
     const store = createStore(
       (state, action) => ({ core: reducer(state?.core, action) }),
-      applyMiddleware(thunk, bootMock(requests)),
+      applyMiddleware(thunk, bootMock(requests, csrfReply)),
     );
     await store.dispatch(initialize());
     return { store, requests };
@@ -218,12 +231,111 @@ describe("initialize", () => {
     expect(store.getState().core.isInitialized).toBe(true);
   });
 
-  it("mirrors the csrftoken cookie without asking the server", async () => {
-    document.cookie = "csrftoken=cookie-token";
+  it("stores the token the server issues even when a csrftoken cookie is readable", async () => {
+    // Cookies are not scoped by port: another application on the same host can leave one.
+    document.cookie = "csrftoken=other-app-token";
 
     const { requests } = await boot();
 
-    expect(requests.some((r) => r.query?.includes("getCsrfToken"))).toBe(false);
-    expect(getLocalStorage("csrfToken")).toBe("cookie-token");
+    expect(requests.some((r) => r.query?.includes("getCsrfToken"))).toBe(true);
+    expect(getLocalStorage("csrfToken")).toBe("session-token");
+  });
+
+  it.each([
+    ["a csrftoken cookie is readable", "csrftoken=cookie-token"],
+    ["no csrftoken cookie is readable", null],
+  ])("keeps the user signed in and stores nothing when the token request fails and %s", async (_, cookie) => {
+    if (cookie) document.cookie = cookie;
+
+    const { store } = await boot(NOT_OFFERED);
+
+    const { core } = store.getState();
+    expect(core.user).toMatchObject({ id: 1 });
+    expect(core.authError).toBeFalsy();
+    expect(core.isInitialized).toBe(true);
+    expect(getLocalStorage("csrfToken")).toBeNull();
+  });
+
+  it("sends the current csrftoken cookie after a boot that stored no token", async () => {
+    document.cookie = "csrftoken=cookie-before-login";
+    const { store, requests } = await boot(NOT_OFFERED);
+
+    // Django rotates the cookie on login.
+    document.cookie = "csrftoken=cookie-after-login";
+    await store.dispatch(graphql("{ mutationLogs { totalCount } }"));
+
+    const query = requests.find((r) => r.query?.includes("mutationLogs"));
+    expect(query.headers["X-CSRFToken"]).toBe("cookie-after-login");
+  });
+});
+
+describe("X-CSRFToken header", () => {
+  /**
+   * Answers as a backend would: tokenAuth, getCsrfToken with the token bound to the session,
+   * the current user over REST, and an empty result for any other query. Records each request.
+   */
+  const serverMock = (requests) => () => (next) => (action) => {
+    const rsaa = action[RSAA];
+    if (!rsaa) return next(action);
+    const query = rsaa.body ? JSON.parse(rsaa.body).query : null;
+    requests.push({ endpoint: rsaa.endpoint, query, headers: rsaa.headers });
+    const [req, resp] = rsaa.types;
+    next({ type: req.type ?? req, meta: req.meta });
+    let payload = { data: {} };
+    if (query?.includes("tokenAuth")) payload = { data: { tokenAuth: { refreshExpiresIn: 1 } } };
+    else if (query?.includes("getCsrfToken")) payload = { data: { getCsrfToken: { csrfToken: "login-token" } } };
+    else if (!query) payload = { id: 1, i_user: { id: 1, rights: [] } };
+    const success = { type: resp.type ?? resp, payload, meta: resp.meta };
+    next(success);
+    return Promise.resolve(success);
+  };
+
+  const makeServer = () => {
+    const requests = [];
+    const store = createStore(
+      (state, action) => ({ core: reducer(state?.core, action) }),
+      applyMiddleware(thunk, serverMock(requests)),
+    );
+    return { store, requests };
+  };
+
+  const QUERY = "{ mutationLogs { totalCount } }";
+  const csrfHeaderOf = (requests, fragment) =>
+    requests.find((r) => r.query?.includes(fragment))?.headers["X-CSRFToken"];
+
+  afterEach(() => {
+    window.localStorage.clear();
+    document.cookie = "csrftoken=; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  });
+
+  it("carries the stored token when a csrftoken cookie is also readable", async () => {
+    setLocalStorage("csrfToken", "login-token");
+    document.cookie = "csrftoken=other-app-token";
+    const { store, requests } = makeServer();
+
+    await store.dispatch(graphql(QUERY));
+
+    expect(csrfHeaderOf(requests, "mutationLogs")).toBe("login-token");
+  });
+
+  it("carries the csrftoken cookie when no token is stored", async () => {
+    document.cookie = "csrftoken=cookie-token";
+    const { store, requests } = makeServer();
+
+    await store.dispatch(graphql(QUERY));
+
+    expect(csrfHeaderOf(requests, "mutationLogs")).toBe("cookie-token");
+  });
+
+  it("carries the token issued at login on the requests that follow it", async () => {
+    document.cookie = "csrftoken=other-app-token";
+    const { store, requests } = makeServer();
+
+    await store.dispatch(login({ username: "Admin", password: "secret" }));
+    await store.dispatch(graphql(QUERY));
+
+    const currentUser = requests.find((r) => r.endpoint.endsWith("/core/users/current_user/"));
+    expect(currentUser.headers["X-CSRFToken"]).toBe("login-token");
+    expect(csrfHeaderOf(requests, "mutationLogs")).toBe("login-token");
   });
 });

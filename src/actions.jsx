@@ -403,9 +403,10 @@ export function fetch(config) {
   // the caller (boot probe) can still refresh. Must not reach the RSAA action.
   const { silent, ...rsaaConfig } = config;
 
-  // Prefer the live cookie (Django rotates it on login; a stale stored value fails
-  // CSRF); fall back to storage when there is no cookie (prod session-based CSRF).
-  const csrfToken = getCsrfToken() ?? getLocalStorage("csrfToken");
+  // Storage holds only a token the server issued through getCsrfToken. The csrftoken
+  // cookie, which another application on the same host may set (cookies ignore the
+  // port), is read live on each request and only when nothing is stored.
+  const csrfToken = getLocalStorage("csrfToken") ?? getCsrfToken();
 
   return async (dispatch, getState) => {
     const state = getState();
@@ -613,7 +614,11 @@ export function login(credentials) {
   };
 }
 
-export function fetchCsrfToken(jwtToken) {
+/**
+ * Asks the server for the CSRF token bound to the session. `failureType` is the action a
+ * non-2xx answer dispatches; the default, CORE_AUTH_ERR, signs the user out.
+ */
+export function fetchCsrfToken(jwtToken, failureType = "CORE_AUTH_ERR") {
   return async (dispatch) => {
     const csrfQuery = `mutation {
       getCsrfToken {
@@ -625,7 +630,7 @@ export function fetchCsrfToken(jwtToken) {
       graphqlMutation(
         csrfQuery,
         {},
-        ["CORE_AUTH_CSRTOKEN_REQ", "CORE_AUTH_CSRTOKEN_RESP", "CORE_AUTH_ERR"],
+        ["CORE_AUTH_CSRTOKEN_REQ", "CORE_AUTH_CSRTOKEN_RESP", failureType],
         {},
         false,
         // Without a JWT the session cookie authenticates the request.
@@ -680,10 +685,11 @@ export function initialize() {
       await clearExpiredSession();
       dispatch({ type: "CORE_AUTH_LOGOUT" });
     } else if (!session?.error && !getLocalStorage("csrfToken")) {
-      // Mirror the csrftoken cookie so later requests send a matching X-CSRFToken. With
-      // CSRF_USE_SESSIONS (prod) there is no such cookie: a session opened outside /front,
-      // e.g. by a Django admin login, has to ask the server for its token.
-      const csrfToken = getCsrfToken() ?? (await dispatch(fetchCsrfToken()))?.payload?.data?.getCsrfToken?.csrfToken;
+      // A session opened outside the login form, e.g. by a Django admin login, has no
+      // stored token: ask the server for the one bound to the session. A failed request
+      // leaves the user signed in and stores nothing, so fetch() keeps reading the cookie.
+      const response = await dispatch(fetchCsrfToken(undefined, "CORE_AUTH_CSRTOKEN_ERR"));
+      const csrfToken = response?.payload?.data?.getCsrfToken?.csrfToken;
       if (csrfToken) {
         setLocalStorage("csrfToken", csrfToken);
       }
