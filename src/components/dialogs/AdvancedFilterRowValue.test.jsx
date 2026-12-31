@@ -32,7 +32,7 @@ const CHOSEN = {
   income: { field: "income", filter: "gte", type: "integer", value: "" },
 };
 
-const renderRow = (field, currentFilter = {}) => {
+const renderRow = (field, currentFilter = {}, renderOptions = {}) => {
   const setCurrentFilter = vi.fn();
   const setFilters = vi.fn();
   const current = { ...CHOSEN[field], ...currentFilter };
@@ -45,6 +45,7 @@ const renderRow = (field, currentFilter = {}) => {
       filters={[current]}
       setFilters={setFilters}
     />,
+    renderOptions,
   );
   return { ...view, setCurrentFilter, setFilters };
 };
@@ -77,6 +78,28 @@ describe("AdvancedFilterRowValue", () => {
     renderRow("residence", { value: "1" });
 
     expect(valueControl()).toHaveTextContent("Rural");
+  });
+
+  it("translates the label of an option that is a translation key", () => {
+    CUSTOM_FILTERS.push({
+      field: "roof",
+      filter: ["iexact"],
+      type: "string",
+      options: [
+        { value: "1", label: "codelist.roof.1" },
+        { value: "3", label: "Thatch" },
+      ],
+    });
+    try {
+      renderRow("notes", { field: "roof", filter: "iexact" }, { messages: { "codelist.roof.1": "Metal sheet" } });
+
+      fireEvent.mouseDown(valueControl());
+
+      const list = within(screen.getByRole("listbox"));
+      expect(list.getAllByRole("option").map((o) => o.textContent)).toEqual(["Metal sheet", "Thatch"]);
+    } finally {
+      CUSTOM_FILTERS.pop();
+    }
   });
 
   it("keeps a text box for a string field without options", () => {

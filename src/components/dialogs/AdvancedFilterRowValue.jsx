@@ -79,7 +79,9 @@ const AdvancedFilterRowValue = ({
     // A field that declares its own options is chosen from a list, whatever its type; the code is the value.
     const fieldOptions = customFilters?.find((customFilter) => customFilter.field === currentFilter.field)?.options;
     if (Array.isArray(fieldOptions) && fieldOptions.length > 0) {
-      return <SelectInput options={fieldOptions} {...commonProps} />;
+      // A label may be a translation key; one the catalogue does not know is shown as given.
+      const labelled = fieldOptions.map(({ value, label }) => ({ value, label: intl.messages[label] ?? label }));
+      return <SelectInput options={labelled} {...commonProps} />;
     }
 
     switch (type) {
