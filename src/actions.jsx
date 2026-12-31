@@ -454,13 +454,30 @@ async function isRefusedForCsrfToken(body, response) {
 }
 
 /**
- * Sends a GraphQL request, and once more with a new CSRF token when the server refused the one it
- * carried before running anything. The answer to the second attempt is final, and a refusal that
- * no new token follows is returned as is: fetch() opens the session-expired flow on both.
+ * Whether the credentials a request travels with still identify the user of the page: another user
+ * may have signed in from another tab. False when the server does not answer or the page has no user.
  */
-const sendRenewingCsrfToken = (dispatch) => async (endpoint, init) => {
+async function isSentByPageUser(getState, endpoint, init) {
+  const username = getState().core?.user?.username;
+  if (!username) return false;
+  try {
+    const response = await window.fetch(endpoint, { ...init, body: JSON.stringify({ query: "{ user { username } }" }) });
+    return (await response.json()).data?.user?.username === username;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sends a GraphQL request, and once more with a new CSRF token when the server refused the one it
+ * carried before running anything. The answer to the second attempt is final. A refusal is returned
+ * as is when no new token follows it or when another user is signed in, checked before a token is
+ * asked for or stored: fetch() opens the session-expired flow.
+ */
+const sendRenewingCsrfToken = (dispatch, getState) => async (endpoint, init) => {
   const response = await window.fetch(endpoint, init);
   if (!(await isRefusedForCsrfToken(init.body, response))) return response;
+  if (!(await isSentByPageUser(getState, endpoint, init))) return response;
 
   // Another request may have renewed the token since this one was sent.
   const stored = getLocalStorage("csrfToken");
@@ -491,7 +508,7 @@ export function fetch(config) {
     try {
       action = await dispatch({
         [RSAA]: {
-          ...(renewsCsrfToken && { fetch: sendRenewingCsrfToken(dispatch) }),
+          ...(renewsCsrfToken && { fetch: sendRenewingCsrfToken(dispatch, getState) }),
           ...rsaaConfig,
           headers: {
             "Content-Type": "application/json",

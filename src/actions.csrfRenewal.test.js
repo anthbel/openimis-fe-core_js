@@ -12,6 +12,7 @@ const thunk =
   (action) =>
     typeof action === "function" ? action(dispatch, getState) : next(action);
 
+const PAGE_USER = "agent";
 const QUERY = "{ mutationLogs { totalCount } }";
 const MUTATION = `
   mutation ($input: CreateRoleMutationInput!) {
@@ -33,14 +34,15 @@ const refusal = (path) => ({
  * query or a mutation that carries another token, on the root field and before running it.
  */
 const makeServer = ({ issues = true, accepts = true, authorization } = {}) => {
-  const server = { sessionToken: null, requests: [], ran: [] };
+  const server = { sessionToken: null, user: PAGE_USER, requests: [], ran: [] };
   const signedIn = (headers) => authorization === undefined || headers.Authorization === authorization;
 
   server.fetch = vi.fn(async (endpoint, { body, headers }) => {
     const { query } = JSON.parse(body);
-    const name = ["getCsrfToken", "mutationLogs", "createRole"].find((field) => query.includes(field));
+    const name = ["getCsrfToken", "mutationLogs", "createRole", "user"].find((field) => query.includes(field));
     server.requests.push({ name, headers });
     if (!signedIn(headers)) return json({ errors: [{ message: "unauthenticated" }] }, 401);
+    if (name === "user") return json({ data: { user: server.user && { username: server.user } } });
     if (name === "getCsrfToken") {
       if (!issues) return json({ errors: [{ message: "unauthenticated" }] }, 401);
       server.sessionToken = `renewed-${server.sent("getCsrfToken").length}`;
@@ -73,6 +75,7 @@ const setup = (options) => {
     (state, action) => ({ core: reducer(state?.core, action) }),
     applyMiddleware(thunk, apiMiddleware, record),
   );
+  store.dispatch({ type: "CORE_USERS_CURRENT_USER_RESP", payload: { username: PAGE_USER } });
   return { server, store, actions };
 };
 
@@ -150,6 +153,55 @@ describe("a request refused for its CSRF token", () => {
     expect(dialogOf(store)).toBe("Session Expired");
   });
 
+  it.each([
+    ["another user is signed in", "admin"],
+    ["nobody is signed in", null],
+  ])("is not sent again, now or at the next attempt, when %s", async (_, user) => {
+    const { server, store } = setup();
+    server.user = user;
+
+    await store.dispatch(graphqlMutation(MUTATION, { input: { name: "Role" } }));
+    await store.dispatch(graphqlMutation(MUTATION, { input: { name: "Role" } }));
+
+    expect(server.ran).toEqual([]);
+    expect(server.sent("createRole")).toHaveLength(2);
+    expect(server.sent("getCsrfToken")).toHaveLength(0);
+    expect(getLocalStorage("csrfToken")).toBe("ended-session-token");
+    expect(dialogOf(store)).toBe("Session Expired");
+  });
+
+  it("is not sent again with the token another user stored from another tab", async () => {
+    const { server, store } = setup();
+    const answer = server.fetch.getMockImplementation();
+    server.fetch.mockImplementationOnce(async (...args) => {
+      const refused = await answer(...args);
+      server.user = "admin";
+      server.sessionToken = "admin-token";
+      setLocalStorage("csrfToken", "admin-token");
+      return refused;
+    });
+
+    await store.dispatch(graphqlMutation(MUTATION, { input: { name: "Role" } }));
+
+    expect(server.ran).toEqual([]);
+    expect(server.sent("createRole")).toHaveLength(1);
+    expect(dialogOf(store)).toBe("Session Expired");
+  });
+
+  it("is not sent again when the server does not say who is signed in", async () => {
+    const { server, store } = setup();
+    const answer = server.fetch.getMockImplementation();
+    server.fetch.mockImplementation((endpoint, init) =>
+      init.body.includes("user {") ? Promise.reject(new TypeError("Failed to fetch")) : answer(endpoint, init),
+    );
+
+    await store.dispatch(graphql(QUERY));
+
+    expect(server.sent("mutationLogs")).toHaveLength(1);
+    expect(server.sent("getCsrfToken")).toHaveLength(0);
+    expect(dialogOf(store)).toBe("Session Expired");
+  });
+
   it("shares one new token with the requests refused at the same time", async () => {
     const { server, store } = setup();
 
@@ -207,6 +259,7 @@ describe("a request refused for its CSRF token", () => {
     expect(response.payload.data.mutationLogs.totalCount).toBe(3);
     expect(server.requests.map((r) => [r.name, r.headers.Authorization])).toEqual([
       ["mutationLogs", authorization],
+      ["user", authorization],
       ["getCsrfToken", authorization],
       ["mutationLogs", authorization],
     ]);
