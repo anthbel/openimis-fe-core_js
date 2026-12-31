@@ -9,6 +9,7 @@ import {
   formatGQLString,
   formatMutation,
   formatServerError,
+  isCsrfRefusalBeforeExecution,
   isSessionError,
   isImpersonationError,
   decodeId,
@@ -39,7 +40,11 @@ const LANGUAGE_FULL_PROJECTION = () => ["name", "code"];
 
 const MODULEPERMISSION_FULL_PROJECTION = () => ["modulePermsList{moduleName, permissions{permsName, permsValue}}"];
 
-const CUSTOM_FILTER_FULL_PROJECTION = () => ["type", "code", "possibleFilters {field, filter, type}"];
+const CUSTOM_FILTER_FULL_PROJECTION = () => [
+  "type",
+  "code",
+  "possibleFilters {field, filter, type, options {value, label}}",
+];
 
 export function fetchCustomFilter(params) {
   const payload = formatQuery("customFilters", params, CUSTOM_FILTER_FULL_PROJECTION());
@@ -398,10 +403,97 @@ export function graphqlMutation(
   };
 }
 
+const CSRF_TOKEN_MUTATION = `mutation {
+      getCsrfToken {
+        csrfToken
+      }
+    }`;
+
+function storeIssuedCsrfToken(response) {
+  const csrfToken = response?.payload?.data?.getCsrfToken?.csrfToken ?? null;
+  if (csrfToken) {
+    setLocalStorage("csrfToken", csrfToken);
+  }
+  return csrfToken;
+}
+
+let csrfRenewal = null;
+
+/**
+ * Asks the server for a new CSRF token and stores it; resolves to null when it issues none.
+ * Callers share the request in flight: a session holds one token, so a second request would void
+ * the token the first one returned. The request is silent, which keeps it out of the renewal.
+ */
+function renewCsrfToken(dispatch, authorization) {
+  csrfRenewal ??= dispatch(
+    graphqlWithVariables(
+      CSRF_TOKEN_MUTATION,
+      {},
+      ["CORE_AUTH_CSRTOKEN_REQ", "CORE_AUTH_CSRTOKEN_RESP", "CORE_AUTH_CSRTOKEN_ERR"],
+      {},
+      authorization ? { Authorization: authorization } : {},
+      { silent: true },
+    ),
+  )
+    .then(storeIssuedCsrfToken)
+    .finally(() => {
+      csrfRenewal = null;
+    });
+  return csrfRenewal;
+}
+
+async function isRefusedForCsrfToken(body, response) {
+  const text = await response.clone().text();
+  // Spares parsing every response twice.
+  if (!/csrf/i.test(text)) return false;
+  try {
+    return isCsrfRefusalBeforeExecution(JSON.parse(body).query, JSON.parse(text));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the credentials a request travels with still identify the user of the page: another user
+ * may have signed in from another tab. False when the server does not answer or the page has no user.
+ */
+async function isSentByPageUser(getState, endpoint, init) {
+  const username = getState().core?.user?.username;
+  if (!username) return false;
+  try {
+    const response = await window.fetch(endpoint, { ...init, body: JSON.stringify({ query: "{ user { username } }" }) });
+    return (await response.json()).data?.user?.username === username;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sends a GraphQL request, and once more with a new CSRF token when the server refused the one it
+ * carried before running anything. The answer to the second attempt is final. A refusal is returned
+ * as is when no new token follows it or when another user is signed in, checked before a token is
+ * asked for or stored: fetch() opens the session-expired flow.
+ */
+const sendRenewingCsrfToken = (dispatch, getState) => async (endpoint, init) => {
+  const response = await window.fetch(endpoint, init);
+  if (!(await isRefusedForCsrfToken(init.body, response))) return response;
+  if (!(await isSentByPageUser(getState, endpoint, init))) return response;
+
+  // Another request may have renewed the token since this one was sent.
+  const stored = getLocalStorage("csrfToken");
+  const csrfToken =
+    stored && stored !== init.headers["X-CSRFToken"]
+      ? stored
+      : await renewCsrfToken(dispatch, init.headers.Authorization);
+  if (!csrfToken) return response;
+  return window.fetch(endpoint, { ...init, headers: { ...init.headers, "X-CSRFToken": csrfToken } });
+};
+
 export function fetch(config) {
   // `silent` requests own their 401 handling: no dialog and no cleanup here, so
   // the caller (boot probe) can still refresh. Must not reach the RSAA action.
   const { silent, ...rsaaConfig } = config;
+  const renewsCsrfToken = !silent && config.endpoint === `${baseApiUrl}/graphql`;
 
   // Storage holds only a token the server issued through getCsrfToken. The csrftoken
   // cookie, which another application on the same host may set (cookies ignore the
@@ -416,6 +508,7 @@ export function fetch(config) {
     try {
       action = await dispatch({
         [RSAA]: {
+          ...(renewsCsrfToken && { fetch: sendRenewingCsrfToken(dispatch, getState) }),
           ...rsaaConfig,
           headers: {
             "Content-Type": "application/json",
@@ -598,11 +691,7 @@ export function login(credentials) {
         }
 
         const jwtToken = response.payload.data.tokenAuth.token;
-        const csrfResponse = await dispatch(fetchCsrfToken(jwtToken));
-        const csrfToken = csrfResponse?.payload?.data?.getCsrfToken?.csrfToken;
-        if (csrfToken) {
-          setLocalStorage("csrfToken", csrfToken);
-        }
+        storeIssuedCsrfToken(await dispatch(fetchCsrfToken(jwtToken)));
 
         const action = await dispatch(loadUser());
         return { loginStatus: action.type, message: action?.payload?.response?.detail ?? "" };
@@ -620,15 +709,9 @@ export function login(credentials) {
  */
 export function fetchCsrfToken(jwtToken, failureType = "CORE_AUTH_ERR") {
   return async (dispatch) => {
-    const csrfQuery = `mutation {
-      getCsrfToken {
-        csrfToken
-      }
-    }`;
-
     return dispatch(
       graphqlMutation(
-        csrfQuery,
+        CSRF_TOKEN_MUTATION,
         {},
         ["CORE_AUTH_CSRTOKEN_REQ", "CORE_AUTH_CSRTOKEN_RESP", failureType],
         {},
@@ -688,11 +771,7 @@ export function initialize() {
       // A session opened outside the login form, e.g. by a Django admin login, has no
       // stored token: ask the server for the one bound to the session. A failed request
       // leaves the user signed in and stores nothing, so fetch() keeps reading the cookie.
-      const response = await dispatch(fetchCsrfToken(undefined, "CORE_AUTH_CSRTOKEN_ERR"));
-      const csrfToken = response?.payload?.data?.getCsrfToken?.csrfToken;
-      if (csrfToken) {
-        setLocalStorage("csrfToken", csrfToken);
-      }
+      storeIssuedCsrfToken(await dispatch(fetchCsrfToken(undefined, "CORE_AUTH_CSRTOKEN_ERR")));
     }
 
     return dispatch({ type: "CORE_INITIALIZED" });

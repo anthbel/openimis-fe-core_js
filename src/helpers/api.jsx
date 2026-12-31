@@ -227,6 +227,25 @@ export const normalizeGraphqlErrorMessage = (message) =>
 export const isCsrfError = (error) =>
   normalizeGraphqlErrorMessage(error?.message).includes("csrf token missing or incorrect");
 
+/**
+ * True when the server refused a GraphQL request for its CSRF token and ran none of it, so that the
+ * request can be sent again. A query only reads. A mutation request ran nothing when each of its
+ * root fields is null with the refusal on the field itself: an error deeper in the result, or a
+ * field without one, means a mutation ran.
+ */
+export const isCsrfRefusalBeforeExecution = (query, response) => {
+  const refusals = (response?.errors ?? []).filter(isCsrfError);
+  if (!refusals.length) return false;
+  if (typeof query === "string" && !/\bmutation\b/.test(query)) return true;
+  const fields = Object.entries(response.data ?? {});
+  return (
+    fields.length > 0 &&
+    fields.every(
+      ([field, value]) => value === null && refusals.some(({ path }) => path?.length === 1 && path[0] === field),
+    )
+  );
+};
+
 // True when the session needs re-authentication: HTTP 401 or a CSRF failure.
 // Name is a misnomer (not a generic session error); kept to avoid a coordinated
 // export rename in openimis-fe_js — isReauthRequired would fit better.
