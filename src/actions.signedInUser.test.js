@@ -253,6 +253,27 @@ describe("a page whose user is no longer the one signed in", () => {
     expect(other.isStopped()).toBe(false);
   });
 
+  it("leaves the session of a user another tab signed in while it was loading without one", async () => {
+    const other = await openTab();
+    const answer = browser.fetch.getMockImplementation();
+    browser.fetch.mockImplementation(async (endpoint, init) => {
+      const response = await answer(endpoint, init);
+      if (init?.body?.includes("refreshToken")) await other.signIn("admin");
+      return response;
+    });
+    browser.requests.length = 0;
+
+    const page = await openTab();
+    await other.save();
+
+    expect(page.user()).toBeUndefined();
+    expect(browser.sent("logout")).toEqual([]);
+    expect(browser.sent("createRole").map(({ as, headers }) => [as, headers["X-CSRFToken"]])).toEqual([
+      ["admin", "csrf-admin"],
+    ]);
+    expect(other.isStopped()).toBe(false);
+  });
+
   it("is not stopped by its own sign-out and sign-in", async () => {
     const page = await openSignedInTab();
     await page.signOut();

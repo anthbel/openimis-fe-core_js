@@ -819,8 +819,9 @@ export function initialize() {
 
     // Act on the resolved session.
     if (authFailed(session)) {
-      // Still unauthenticated: clear any stale session and show login.
-      await clearExpiredSession();
+      // Still unauthenticated: clear any stale session and show login. A record changed since the probe names a
+      // user another tab signed in meanwhile, whose session and storage stay.
+      if (getSignedInUser() === signedInUser) await clearExpiredSession();
       dispatch({ type: "CORE_AUTH_LOGOUT" });
     } else if (!session?.error && !getLocalStorage("csrfToken")) {
       // A session opened outside the login form, e.g. by a Django admin login, has no
