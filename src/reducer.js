@@ -41,6 +41,7 @@ function reducer(
     errorRoleRights: null,
     isInitialized: false,
     authError: null,
+    signedInUserChanged: false,
     paginationPage: 0,
     afterCursor: null,
     beforeCursor: null,
@@ -475,9 +476,15 @@ function reducer(
       return {
         ...state,
         user: null,
+        signedInUserChanged: false,
         authError: formatServerError(action.payload),
       };
     }
+    case "CORE_SIGNED_IN_USER_CHANGED":
+      return {
+        ...state,
+        signedInUserChanged: action.payload,
+      };
     case "CORE_INITIALIZED":
       return {
         ...state,
@@ -487,6 +494,7 @@ function reducer(
       return {
         ...state,
         user: null,
+        signedInUserChanged: false,
         fetchedHistoricalMutations: false,
         mutations: [],
         mutationResults: {},

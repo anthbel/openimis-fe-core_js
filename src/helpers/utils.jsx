@@ -3,6 +3,7 @@ import { SAML_LOGOUT_PATH } from "../constants";
 import GetIconComponent from "./icons";
 import React from "react";
 import { clearExpiredSession } from "./api";
+import { isAnotherUserSignedIn } from "./signedInUser";
 import { clearLocalStorage } from "./useLocalStorage";
 
 export const ensureArray = (maybeArray) => {
@@ -313,15 +314,17 @@ export const handleBootLogout = () => {
  *
  * The order matters: the request headers carry the stored csrfToken, so clearing
  * storage first would strip the logout request of its own CSRF token. Storage is
- * wiped in `finally` so a failing request still leaves nothing behind.
+ * wiped in `finally` so a failing request still leaves nothing behind. The storage
+ * of another user, signed in from another tab, is left alone.
  *
  * Resolves to true when the server confirmed the logout.
  */
 export const onLogout = async (dispatch) => {
+  const keepsStorage = isAnotherUserSignedIn();
   try {
     return await dispatch(logout());
   } finally {
-    clearLocalStorage();
+    if (!keepsStorage) clearLocalStorage();
   }
 };
 

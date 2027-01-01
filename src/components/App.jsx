@@ -11,6 +11,7 @@ import FatalErrorPage from "./generics/FatalError";
 import { clearConfirm, toggleCurrentCalendarType, fetchMaxLengthConstraints } from "../actions";
 import AlertDialog from "./dialogs/AlertDialog";
 import ConfirmDialog from "./dialogs/ConfirmDialog";
+import SignedInUserDialog from "./dialogs/SignedInUserDialog";
 import { bindActionCreators } from "redux";
 import Contributions from "./generics/Contributions";
 import LoginPage from "../pages/LoginPage";
@@ -161,6 +162,7 @@ const App = (props) => {
             <ToastProvider>
               <AlertDialog />
               <ConfirmDialog confirm={confirm} onConfirm={clearConfirm} />
+              <SignedInUserDialog />
               {economicUnitConfig ? (
                 <Contributions
                   contributionKey={ECONOMIC_UNIT_DIALOG_CONTRIBUTION_KEY}

@@ -17,6 +17,13 @@ import {
 import * as Sentry from "@sentry/react";
 import { getLocalStorage, setLocalStorage } from "./helpers/useLocalStorage";
 import { scrubSecrets } from "./helpers/secrets";
+import {
+  beginSignIn,
+  getSignedInUser,
+  isAnotherUserSignedIn,
+  isPageUserSignedIn,
+  setPageUser,
+} from "./helpers/signedInUser";
 import { MUTATION_ERROR, MUTATION_SUCCESS } from "./helpers/mutations";
 import { isUnauthenticatedRoute, onLogout } from "./helpers/utils";
 import { extractMutationResult, storeMutationResult } from "./helpers/mutationAlert";
@@ -204,6 +211,7 @@ export function graphql(payload, type = "GRAPHQL_QUERY", params = {}) {
           ],
         }),
       );
+      if (response?.notSent) return response;
       if (response?.error) {
         dispatch(coreAlert(formatServerError(response.payload)));
       }
@@ -261,6 +269,7 @@ export function graphqlWithVariables(operation, variables, type = "GRAPHQL_QUERY
         ],
       }),
     );
+    if (response?.notSent) return response;
     dispatch(autoJournalize(params));
     recordMutationResponse(dispatch, response);
     return response;
@@ -359,6 +368,9 @@ export function graphqlMutation(
   // a later one merges over the entry and an undefined label would erase the first.
   const clientMutationLabel = variables?.input?.clientMutationLabel ?? params.clientMutationLabel;
   return async (dispatch) => {
+    const notSent = dispatch(stopForChangedUser());
+    if (notSent) return clientMutationId ? undefined : notSent;
+
     // The user asked for this, so it belongs in the journal whatever becomes of it -
     // including a rejection. Added before the request so the journal sees it processing:
     // an entry that only ever appears final raises no completion notice.
@@ -459,7 +471,7 @@ async function isRefusedForCsrfToken(body, response) {
  */
 async function isSentByPageUser(getState, endpoint, init) {
   const username = getState().core?.user?.username;
-  if (!username) return false;
+  if (!username || !isPageUserSignedIn()) return false;
   try {
     const response = await window.fetch(endpoint, { ...init, body: JSON.stringify({ query: "{ user { username } }" }) });
     return (await response.json()).data?.user?.username === username;
@@ -485,9 +497,40 @@ const sendRenewingCsrfToken = (dispatch, getState) => async (endpoint, init) => 
     stored && stored !== init.headers["X-CSRFToken"]
       ? stored
       : await renewCsrfToken(dispatch, init.headers.Authorization);
-  if (!csrfToken) return response;
+  if (!csrfToken || !isPageUserSignedIn()) return response;
   return window.fetch(endpoint, { ...init, headers: { ...init.headers, "X-CSRFToken": csrfToken } });
 };
+
+/**
+ * Opens the reload prompt when the user of the page is no longer the one signed in to the browser, closes it
+ * otherwise, and returns whether it is open. Reads the local storage only; no request is sent.
+ */
+export function checkSignedInUser() {
+  return (dispatch, getState) => {
+    const core = getState().core;
+    const changed = Boolean(core?.user) && !isPageUserSignedIn();
+    if (changed !== Boolean(core?.signedInUserChanged)) {
+      dispatch({ type: "CORE_SIGNED_IN_USER_CHANGED", payload: changed });
+    }
+    return changed;
+  };
+}
+
+/** Closes the reload prompt. The page stays stopped: its next request opens the prompt again. */
+export function dismissSignedInUserChange() {
+  return { type: "CORE_SIGNED_IN_USER_CHANGED", payload: false };
+}
+
+/**
+ * To call before a request. Returns null when the page may send it; otherwise opens the reload prompt and
+ * returns the answer to hand back in place of the server's, an error marked `notSent`.
+ */
+export function stopForChangedUser() {
+  return (dispatch) =>
+    dispatch(checkSignedInUser())
+      ? { error: true, notSent: true, payload: { message: "Not sent: the signed-in user has changed" } }
+      : null;
+}
 
 export function fetch(config) {
   // `silent` requests own their 401 handling: no dialog and no cleanup here, so
@@ -501,6 +544,11 @@ export function fetch(config) {
   const csrfToken = getLocalStorage("csrfToken") ?? getCsrfToken();
 
   return async (dispatch, getState) => {
+    if (!silent) {
+      const notSent = dispatch(stopForChangedUser());
+      if (notSent) return notSent;
+    }
+
     const state = getState();
     const impersonatedUser = state.core?.impersonatedUser;
     let action;
@@ -539,7 +587,8 @@ export function fetch(config) {
         dispatch({ type: "CORE_STOP_IMPERSONATION" });
         // Silent requests (boot probe/refresh) surface the error so the caller
         // can decide — it may still refresh — instead of clearing cookies now.
-        if (!silent) {
+        // When another tab signed out or signed another user in, the reload prompt opens instead of this dialog.
+        if (!silent && !dispatch(checkSignedInUser())) {
           if (isUnauthenticatedRoute()) {
             await clearExpiredSession();
             dispatch({ type: "CORE_AUTH_LOGOUT" });
@@ -673,6 +722,7 @@ export function login(credentials) {
             }
           }`;
 
+      const restoreSignedInUser = beginSignIn();
       try {
         const response = await dispatch(
           graphqlMutation(
@@ -684,6 +734,7 @@ export function login(credentials) {
             {},
           ),
         );
+        if (!response.payload?.data?.tokenAuth) restoreSignedInUser();
         if (response.payload?.errors?.length > 0) {
           const errorMessage = response.payload.errors[0].message;
           dispatch(authError({ message: errorMessage }));
@@ -694,6 +745,7 @@ export function login(credentials) {
         storeIssuedCsrfToken(await dispatch(fetchCsrfToken(jwtToken)));
 
         const action = await dispatch(loadUser());
+        if (!action?.error) setPageUser(action?.payload?.id);
         return { loginStatus: action.type, message: action?.payload?.response?.detail ?? "" };
       } catch (error) {
         dispatch(authError({ message: error.message }));
@@ -749,6 +801,7 @@ export function initialize() {
         a?.payload?.errors || a?.payload?.response?.errors || [],
       );
 
+    const signedInUser = getSignedInUser();
     // Silent probe: a valid auth cookie (/front JWT or Django session) loads the user.
     let session = await dispatch(loadUser({ silent: true }));
 
@@ -762,10 +815,13 @@ export function initialize() {
       }
     }
 
+    if (!session?.error) setPageUser(session?.payload?.id, signedInUser);
+
     // Act on the resolved session.
     if (authFailed(session)) {
-      // Still unauthenticated: clear any stale session and show login.
-      await clearExpiredSession();
+      // Still unauthenticated: clear any stale session and show login. A record changed since the probe names a
+      // user another tab signed in meanwhile, whose session and storage stay.
+      if (getSignedInUser() === signedInUser) await clearExpiredSession();
       dispatch({ type: "CORE_AUTH_LOGOUT" });
     } else if (!session?.error && !getLocalStorage("csrfToken")) {
       // A session opened outside the login form, e.g. by a Django admin login, has no
@@ -804,6 +860,11 @@ export function logout() {
         }
       }
     `;
+    // The session belongs to the user another tab signed in: only this page is signed out.
+    if (isAnotherUserSignedIn()) {
+      dispatch({ type: "CORE_AUTH_LOGOUT" });
+      return true;
+    }
     // Silent: a 401 or CSRF failure here must not raise the session-expired
     // dialog, whose confirmation calls straight back into logout.
     const response = await dispatch(
