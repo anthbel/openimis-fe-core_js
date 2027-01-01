@@ -41,6 +41,7 @@ const HistoryIcon = GetIconComponent("History");
 const InfoIcon = GetIconComponent("InfoOutlined");
 import { fetchMutation, fetchHistoricalMutations, coreAlert, mutationErrorText } from "../actions";
 import withModulesManager from "../helpers/modules";
+import { isPageUserSignedIn } from "../helpers/signedInUser";
 import { getLocalStorage, setLocalStorage } from "../helpers/useLocalStorage";
 import { useTranslations } from "../helpers/i18n";
 import { buildMutationAlert } from "../helpers/mutationAlert";
@@ -538,6 +539,8 @@ class JournalDrawer extends Component {
   };
 
   checkProcessing = () => {
+    // The reload prompt answers the user's requests, not this timer's: closed by the user, it stays closed.
+    if (!isPageUserSignedIn()) return;
     var clientMutationIds = this.state.displayedMutations.filter((m) => m.status === 0).map((m) => m.clientMutationId);
     //TODO: change for a "fetchMutationS(ids)"  > requires id_In backend implementation
     if (this.state.limitMutationLogsQuery) {

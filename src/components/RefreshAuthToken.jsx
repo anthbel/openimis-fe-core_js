@@ -1,5 +1,6 @@
 import { useRef, useEffect } from "react";
 import { useAuthentication } from "../helpers/hooks";
+import { isPageUserSignedIn } from "../helpers/signedInUser";
 
 const RefreshAuthToken = () => {
   const auth = useAuthentication();
@@ -7,7 +8,8 @@ const RefreshAuthToken = () => {
 
   useEffect(() => {
     if (auth.isAuthenticated) {
-      intervalRef.current = setInterval(auth.refresh, 2 * 60 * 1000); // Refresh the token every 2 minutes
+      // Refresh the token every 2 minutes, without opening the reload prompt when the page's user has changed.
+      intervalRef.current = setInterval(() => isPageUserSignedIn() && auth.refresh(), 2 * 60 * 1000);
     }
 
     return () => {

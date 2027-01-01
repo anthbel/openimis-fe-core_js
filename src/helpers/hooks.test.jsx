@@ -1,5 +1,5 @@
 import React from "react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { Provider } from "react-redux";
 import { ApiError, RSAA } from "redux-api-middleware";
@@ -7,6 +7,7 @@ import { applyMiddleware, createStore } from "redux";
 
 import { enrichMutationOperation, useGraphqlMutation, useGraphqlQuery } from "./hooks";
 import reducer from "../reducer";
+import { SIGNED_IN_USER_KEY, setPageUser } from "./signedInUser";
 
 /** redux-thunk is an assembly dependency; the two lines it contributes are cheaper to inline. */
 const thunk =
@@ -200,5 +201,82 @@ describe("useGraphqlQuery", () => {
 
     expect(result.current.isLoading).toBe(false);
     expect(result.current.data).toEqual(cycles("PCY2").data);
+  });
+
+  describe("while the user of the page is no longer the one signed in", () => {
+    const signIn = (user) => window.localStorage.setItem(SIGNED_IN_USER_KEY, JSON.stringify(user));
+
+    /** A page that has read a cycle and polls it, either way a page polls. */
+    const openPollingPage = async () => {
+      let code = 0;
+      const { store, queries, wrapper } = setup(() => cycles(`PCY${(code += 1)}`));
+      store.dispatch({ type: "CORE_USERS_CURRENT_USER_RESP", payload: { id: "id-agent", username: "agent" } });
+      setPageUser("id-agent");
+      const { result, rerender } = renderHook(
+        ({ search, refreshKey }) => useGraphqlQuery(PICKER_QUERY, { search }, { keepStale: true, refreshKey }),
+        { wrapper, initialProps: { search: "PCY", refreshKey: 0 } },
+      );
+      await act(async () => {});
+      let tick = 0;
+      return {
+        store,
+        queries,
+        result,
+        polls: {
+          refetch: () => act(async () => result.current.refetch()),
+          refreshKey: () => act(async () => rerender({ search: "PCY", refreshKey: (tick += 1) })),
+        },
+        search: (search) => act(async () => rerender({ search, refreshKey: tick })),
+      };
+    };
+
+    afterEach(() => {
+      setPageUser(null);
+      window.localStorage.clear();
+    });
+
+    it.each(["refetch", "refreshKey"])(
+      "keeps what it shows and goes on when that user is back, polling by %s",
+      async (way) => {
+        const page = await openPollingPage();
+        const poll = page.polls[way];
+
+        signIn("id-admin");
+        await poll();
+        await poll();
+        expect(page.queries).toHaveLength(1);
+        expect(page.result.current).toMatchObject({ isLoading: false, error: null, data: cycles("PCY1").data });
+        expect(page.store.getState().core.signedInUserChanged).toBe(false);
+
+        signIn("id-agent");
+        await poll();
+        expect(page.queries).toHaveLength(2);
+        expect(page.result.current).toMatchObject({ isLoading: false, error: null, data: cycles("PCY2").data });
+      },
+    );
+
+    it("opens the reload prompt for another query", async () => {
+      const page = await openPollingPage();
+
+      signIn("id-admin");
+      await page.search("other");
+
+      expect(page.queries).toHaveLength(1);
+      expect(page.store.getState().core.signedInUserChanged).toBe(true);
+      expect(page.result.current.error).toBeTruthy();
+    });
+
+    it("opens the reload prompt for a query asked for the first time", async () => {
+      const { store, queries, wrapper } = setup(() => cycles("PCY1"));
+      store.dispatch({ type: "CORE_USERS_CURRENT_USER_RESP", payload: { id: "id-agent", username: "agent" } });
+      setPageUser("id-agent");
+      const { result } = renderHook(() => useGraphqlQuery(PICKER_QUERY, {}, { skip: true }), { wrapper });
+
+      signIn("id-admin");
+      await act(async () => result.current.refetch());
+
+      expect(queries).toEqual([]);
+      expect(store.getState().core.signedInUserChanged).toBe(true);
+    });
   });
 });

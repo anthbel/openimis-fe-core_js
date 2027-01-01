@@ -2,6 +2,7 @@ import { useModulesManager } from "./modules";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useSelector, useDispatch } from "react-redux";
 import { refreshAuthToken, login, logout, initialize, graphqlWithVariables, graphqlMutation, mutationErrorText } from "../actions";
+import { isPageUserSignedIn } from "./signedInUser";
 import _ from "lodash";
 
 const MUTATION_RESULT_FIELDS = ["internalId", "status", "success", "error", "message", "metadata"];
@@ -103,14 +104,20 @@ export const useGraphqlQuery = (operation, variables, config = {}) => {
     }
   }
 
+  // Reads the same query again, as a page that polls does. Once the user of the page is no longer the one signed
+  // in, nothing is sent and the screen stays as it is, without the reload prompt, so the next reading after that
+  // user is back goes on.
+  async function fetchAgain() {
+    const asked = latestRequest.current > 0;
+    if (!asked || isPageUserSignedIn()) await fetchQuery();
+  }
+
   useEffect(() => {
     if (!isMounted) return;
-    if (
-      operation !== prevOperation ||
-      !_.isEqual(variables, prevVariables) ||
-      (config.refreshKey !== undefined && config.refreshKey !== prevRefreshKey)
-    ) {
+    if (operation !== prevOperation || !_.isEqual(variables, prevVariables)) {
       fetchQuery();
+    } else if (config.refreshKey !== undefined && config.refreshKey !== prevRefreshKey) {
+      fetchAgain();
     }
   }, [operation, variables, config.refreshKey]);
 
@@ -122,7 +129,7 @@ export const useGraphqlQuery = (operation, variables, config = {}) => {
   }, []);
   return {
     ...queryState,
-    refetch: fetchQuery,
+    refetch: fetchAgain,
   };
 };
 
