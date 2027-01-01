@@ -35,4 +35,7 @@ export function beginSignIn() {
 
 export const isPageUserSignedIn = () => !pageUser || getSignedInUser() === pageUser;
 
+/** Opens the reload prompt when the user of the page has changed, for code that has no `dispatch`. */
+export const askToReload = () => window.dispatchEvent(new StorageEvent("storage", { key: SIGNED_IN_USER_KEY }));
+
 export const isAnotherUserSignedIn = () => !isPageUserSignedIn() && Boolean(getSignedInUser());

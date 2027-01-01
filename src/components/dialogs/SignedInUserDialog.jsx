@@ -17,7 +17,8 @@ const SignedInUserDialog = () => {
   const { formatMessage } = useTranslations(MODULE_NAME);
 
   useEffect(() => {
-    // `storage` fires for the changes of other tabs only; its key is null when the storage was cleared.
+    // The browser sends `storage` for the changes of other tabs, with a null key when the storage was cleared;
+    // askToReload() sends it for this page.
     const onStorage = ({ key }) => {
       if (key === null || key === SIGNED_IN_USER_KEY) dispatch(checkSignedInUser());
     };
