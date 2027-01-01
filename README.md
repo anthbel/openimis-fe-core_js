@@ -158,6 +158,7 @@ Whenever the **individual** global schema changes (you add or remove a filter fi
 - `graphql`: helper to send the GraphQL queries (HTTP POST) and dispatch appropriate actions to redux
 - `coreAlert`: helper to open the alert modal pop (cfr. AlertDialog)
 - `coreConfirm`: helper to open the confirm modal pop (cfr. ConfirmDialog)
+- `stopForChangedUser`: to dispatch before a request sent without the helpers above (a file upload or download with `window.fetch`). Returns `null` when the page may send it. When another tab signed out or signed another user in, it opens the reload prompt (cfr. SignedInUserDialog) and returns `{ error: true, notSent: true, payload }`: the request must not be sent. `graphql`, `graphqlWithVariables`, `graphqlMutation` and `downloadExport` call it themselves
 
 ### api
 
@@ -243,6 +244,7 @@ Monetary amount decimal places can be controlled using the global `fe-core.numbe
 
 - `CORE_ALERT{_CLEAR}`: display/close the AlertDialog modal pop up
 - `CORE_CONFIRM{_CLEAR}`: display/close the ConfirmDialog modal pop up
+- `CORE_SIGNED_IN_USER_CHANGED`: open/close (boolean payload) the prompt to reload a page whose user is no longer the one signed in to the browser
 - `CORE_USERS_CURRENT_USER_{REQ|RESP|ERR}`: retrieve authenticated info (language, rights,...)
 - `CORE_MUTATION_{ADD|REQ|RESP|ERR}`: mutation lifecycle (request,...)
 - `CORE_HISTORICAL_MUTATIONS_{REQ|RESP|ERR}`: retrieve mutations from previous sessions (init JournalDrawer)

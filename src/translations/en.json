@@ -264,5 +264,7 @@
   "roleManagement.duplicateButton.buttonText": "Duplicate",
   "roleManagement.deleteButton.buttonText": "Delete",
   "input.maxLengthReached": "You have reached the maximum number of characters allowed for this field ({max})",
-  "core.confirmSelect": "Confirm"
+  "core.confirmSelect": "Confirm",
+  "core.signedInUserChanged.title": "The signed-in user has changed",
+  "core.signedInUserChanged.message": "You signed out or signed in as another user in another tab. This page no longer sends anything. Reload it? Changes that are not saved will be lost."
 }

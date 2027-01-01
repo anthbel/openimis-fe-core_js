@@ -1,10 +1,11 @@
-import { baseApiUrl } from "../actions";
+import { baseApiUrl, stopForChangedUser } from "../actions";
 import { EXPORT_FILE_FORMATS } from "../constants";
 import { openBlob } from "./api";
 
 export function downloadExport(export_file, filename, fileFormat = EXPORT_FILE_FORMATS.csv) {
   var url = new URL(`${window.location.origin}${baseApiUrl}/core/fetch_export?export=${export_file}`);
   return (dispatch) => {
+    if (dispatch(stopForChangedUser())) return;
     fetch(url)
       .then((response) => {
         return response.blob();
