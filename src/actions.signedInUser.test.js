@@ -47,7 +47,10 @@ const makeBrowser = () => {
     if (name === "current_user") return json(USERS[browser.cookie]);
     if (name === "getCsrfToken") return json({ data: { getCsrfToken: { csrfToken: `csrf-${browser.cookie}` } } });
     if (name === "refreshToken") return json({ data: { refreshToken: { refreshExpiresIn: 1 } } });
-    if (name === "user {") return json({ data: { user: { username: browser.cookie } } });
+    if (name === "user {") {
+      const { id, username } = USERS[browser.cookie];
+      return json({ data: { user: { id: btoa(`UserGQLType:${id}`), username } } });
+    }
     if (name === "createRole") return json({ data: { createRole: { internalId: "1", success: true } } });
     return json({ data: { [name]: { totalCount: 3 } } });
   });
@@ -355,6 +358,111 @@ describe("a page whose user is no longer the one signed in", () => {
 
     expect(browser.sent("createRole")).toHaveLength(1);
     expect(page.isStopped()).toBe(true);
+  });
+
+  describe("whose session was replaced outside the frontend", () => {
+    /** The session of `username` takes the place of the page's: it refuses the CSRF token of the page. */
+    const signInOutside = (username) => {
+      const answer = browser.fetch.getMockImplementation();
+      browser.cookie = username;
+      browser.fetch.mockImplementation(async (endpoint, init) => {
+        const response = await answer(endpoint, init);
+        const field = ["createRole", "roles"].find((name) => init?.body?.includes(name));
+        if (!field || init.headers["X-CSRFToken"] === `csrf-${browser.cookie}`) return response;
+        const refusal = { message: "CSRF token missing or incorrect.", path: [field] };
+        return json({ errors: [{ ...refusal, extensions: { code: "CSRF_FAILED" } }], data: { [field]: null } });
+      });
+      browser.requests.length = 0;
+    };
+
+    it("asks to reload once the server refuses its save, and sends nothing more", async () => {
+      const page = await openSignedInTab();
+      signInOutside("admin");
+
+      await page.save();
+
+      expect(browser.requests.map(({ name }) => name)).toEqual(["createRole", "user {"]);
+      expect(page.isStopped()).toBe(true);
+      expect(page.dialogs()).toEqual([]);
+
+      await page.save();
+      await page.search();
+
+      expect(browser.requests).toHaveLength(2);
+    });
+
+    it("asks to reload once the server refuses its search", async () => {
+      const page = await openSignedInTab();
+      signInOutside("admin");
+
+      await page.search();
+
+      expect(page.isStopped()).toBe(true);
+      expect(page.dialogs()).toEqual([]);
+    });
+
+    it("stops the other pages of the same user, and runs as the new user once reloaded", async () => {
+      const page = await openSignedInTab();
+      const second = await openTab();
+      signInOutside("admin");
+      await page.search();
+      browser.requests.length = 0;
+
+      await second.save();
+      expect(browser.requests).toEqual([]);
+      expect(second.isStopped()).toBe(true);
+
+      const reloaded = await openTab();
+      await reloaded.save();
+
+      expect(reloaded.user()).toBe("admin");
+      expect(reloaded.isStopped()).toBe(false);
+      expect(browser.sent("createRole").at(-1)).toMatchObject({
+        as: "admin",
+        headers: { "X-CSRFToken": "csrf-admin" },
+      });
+    });
+
+    it("signs out alone, leaving the session of the new user", async () => {
+      const page = await openSignedInTab();
+      signInOutside("admin");
+      await page.search();
+
+      await page.signOut();
+
+      expect(browser.sent("logout")).toEqual([]);
+      expect(page.user()).toBeUndefined();
+    });
+
+    it("leaves the record of a user another tab signed in meanwhile", async () => {
+      const page = await openSignedInTab();
+      signInOutside("admin");
+      const answer = browser.fetch.getMockImplementation();
+      browser.fetch.mockImplementation(async (endpoint, init) => {
+        const response = await answer(endpoint, init);
+        if (init?.body?.includes("user {")) window.localStorage.setItem(USER_KEY, JSON.stringify("id-third"));
+        return response;
+      });
+
+      await page.search();
+
+      expect(JSON.parse(window.localStorage.getItem(USER_KEY))).toBe("id-third");
+      expect(page.isStopped()).toBe(true);
+    });
+
+    it("does not take the user it impersonates for the one signed in", async () => {
+      const page = await openSignedInTab();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      browser.fetch.mockImplementationOnce(async () => json({}, 500));
+      await page.dispatch(({ impersonateUser }) => impersonateUser({ id: btoa("UserGQLType:id-admin") }));
+      expect(page.user()).toBe("agent");
+      signInOutside("admin");
+
+      await page.search();
+
+      expect(browser.sent("user {")).toHaveLength(1);
+      expect(page.isStopped()).toBe(false);
+    });
   });
 
   it("is not stopped in a browser that stores nothing", async () => {

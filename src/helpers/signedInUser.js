@@ -21,6 +21,14 @@ export function setPageUser(userId, known = getSignedInUser()) {
 }
 
 /**
+ * Records the user the server names as the one signed in, for a sign-in made outside the frontend, which leaves
+ * no record. A record another tab changed meanwhile stands.
+ */
+export function recordSignedInUser(userId) {
+  if (isPageUserSignedIn()) setLocalStorage(SIGNED_IN_USER_KEY, userId);
+}
+
+/**
  * Removes the record while a sign-in is under way: the browser takes the new user's cookie before this page
  * knows who it names. Returns the function that puts the record back when the sign-in is refused.
  */
