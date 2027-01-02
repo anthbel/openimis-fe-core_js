@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { useIntl } from "react-intl";
 import { useDispatch } from "react-redux";
 
 import { coreAlert } from "../actions";
@@ -10,6 +11,7 @@ const LogoutPage = () => {
   const history = useHistory();
   const dispatch = useDispatch();
   const modulesManager = useModulesManager();
+  const intl = useIntl();
 
   useEffect(() => {
     const performLogout = async () => {
@@ -20,13 +22,17 @@ const LogoutPage = () => {
         const succeeded = await onLogout(dispatch);
         if (!succeeded) {
           // The local state is cleared regardless, so the app looks signed out
-          // while the server-side session may well still be open. Say so rather
-          // than let the user walk away from a live session.
+          // while the browser may still hold the session's cookies. The default
+          // texts serve the languages that do not translate these keys.
           dispatch(
             coreAlert(
-              "Logout incomplete",
-              "You have been signed out of this browser, but the server could not confirm it. " +
-                "If you are on a shared device, close the browser and tell your administrator.",
+              intl.formatMessage({ id: "core.logoutIncomplete.title", defaultMessage: "Sign-out not confirmed" }),
+              intl.formatMessage({
+                id: "core.logoutIncomplete.message",
+                defaultMessage:
+                  "The server did not confirm the sign-out: reloading the page may open your account again. " +
+                  "If other people use this computer, delete the cookies of this site.",
+              }),
             ),
           );
         }

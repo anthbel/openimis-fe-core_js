@@ -2,7 +2,8 @@ import React from "react";
 import _ from "lodash-uuid";
 import { IconButton } from "@mui/material";
 import GetIconComponent from "./icons";
-import { clearLocalStorage } from "./useLocalStorage";
+import { getSignedInUser } from "./signedInUser";
+import { clearLocalStorage, getLocalStorage } from "./useLocalStorage";
 
 const SortIcon = GetIconComponent("UnfoldMore");
 const SortAscIcon = GetIconComponent("ExpandLess");
@@ -270,6 +271,12 @@ const LOGOUT_MUTATION = `
   }
 `;
 
+export const CSRF_TOKEN_MUTATION = `mutation {
+  getCsrfToken {
+    csrfToken
+  }
+}`;
+
 function getApiUrl() {
   let baseApiUrl = process.env.REACT_APP_API_URL ?? "/api";
   if (baseApiUrl.indexOf("/") !== 0) {
@@ -278,20 +285,41 @@ function getApiUrl() {
   return baseApiUrl;
 }
 
-export const clearExpiredSession = async () => {
+const postWithCookies = (query, csrfToken) =>
+  fetch(`${getApiUrl()}/graphql`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(csrfToken && { "X-CSRFToken": csrfToken }) },
+    credentials: "include",
+    body: JSON.stringify({ query }),
+  });
+
+// At some addresses the server asks a sign-out for the CSRF token of its session, and an ended session holds
+// none: a refused sign-out is sent once more with a new one.
+async function signOutAgain(refusal) {
+  // The storage has been wiped: a signed-in user recorded now signed in meanwhile, and keeps their session.
+  if (!(await refusal.json()).errors?.some(isCsrfError) || getSignedInUser()) return;
+  const issued = await (await postWithCookies(CSRF_TOKEN_MUTATION)).json();
+  const csrfToken = issued.data?.getCsrfToken?.csrfToken;
+  if (csrfToken && !getSignedInUser()) await postWithCookies(LOGOUT_MUTATION, csrfToken);
+}
+
+/**
+ * Wipes the local storage and asks the server to end the session of the browser's cookies. `signOut` marks a
+ * sign-out the user asked for: it carries the stored token and is sent again when refused for it. Without it the
+ * session has already failed and one request is sent.
+ */
+export const clearExpiredSession = async ({ signOut = false } = {}) => {
   if (typeof window === "undefined") {
     return;
   }
 
+  // Read before the wipe: no new token is issued once the access token has expired.
+  const csrfToken = signOut ? getLocalStorage("csrfToken") : null;
   clearLocalStorage();
 
   try {
-    await fetch(`${getApiUrl()}/graphql`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify({ query: LOGOUT_MUTATION }),
-    });
+    const response = await postWithCookies(LOGOUT_MUTATION, csrfToken);
+    if (signOut) await signOutAgain(response);
   } catch (error) {
     console.warn("Failed to clear auth cookies", error);
   }

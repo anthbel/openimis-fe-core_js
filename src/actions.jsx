@@ -3,6 +3,7 @@ import uuid from "lodash-uuid";
 import _ from "lodash";
 import {
   clearExpiredSession,
+  CSRF_TOKEN_MUTATION,
   formatQuery,
   formatPageQuery,
   formatPageQueryWithCount,
@@ -265,6 +266,7 @@ export function graphqlWithVariables(operation, variables, type = "GRAPHQL_QUERY
         method: "POST",
         body: JSON.stringify({ query: operation, variables }),
         silent: options.silent,
+        renewsToken: options.renewsToken,
         headers: {
           ...customHeaders,
         },
@@ -430,12 +432,6 @@ export function graphqlMutation(
   };
 }
 
-const CSRF_TOKEN_MUTATION = `mutation {
-      getCsrfToken {
-        csrfToken
-      }
-    }`;
-
 function storeIssuedCsrfToken(response) {
   const csrfToken = response?.payload?.data?.getCsrfToken?.csrfToken ?? null;
   if (csrfToken) {
@@ -597,8 +593,8 @@ export function fetchWithCsrfToken(url, init = {}) {
 export function fetch(config) {
   // `silent` requests own their 401 handling: no dialog and no cleanup here, so
   // the caller (boot probe) can still refresh. Must not reach the RSAA action.
-  const { silent, ...rsaaConfig } = config;
-  const renewsCsrfToken = !silent && config.endpoint === `${baseApiUrl}/graphql`;
+  const { silent, renewsToken = !silent, ...rsaaConfig } = config;
+  const renewsCsrfToken = renewsToken && config.endpoint === `${baseApiUrl}/graphql`;
 
   const csrfToken = csrfTokenToSend();
 
@@ -919,13 +915,15 @@ export function logout() {
       return true;
     }
     // Silent: a 401 or CSRF failure here must not raise the session-expired
-    // dialog, whose confirmation calls straight back into logout.
+    // dialog, whose confirmation calls straight back into logout. A request refused
+    // for its CSRF token is still sent once more with a new one.
     const response = await dispatch(
-      graphqlWithVariables(mutation, {}, "CORE_AUTH_LOGOUT_MUTATION", {}, {}, { silent: true }),
+      graphqlWithVariables(mutation, {}, "CORE_AUTH_LOGOUT_MUTATION", {}, {}, { silent: true, renewsToken: true }),
     );
-    const succeeded = Boolean(
-      !response?.error && !response?.payload?.errors?.length && response?.payload?.data?.logout?.success,
-    );
+    // A user who signed in meanwhile keeps their session: there is nothing to warn about.
+    const succeeded =
+      isAnotherUserSignedIn() ||
+      Boolean(!response?.error && !response?.payload?.errors?.length && response?.payload?.data?.logout?.success);
 
     // The local state is cleared either way: leaving the app looking signed in
     // after a failed logout is worse than clearing it. Callers get the flag so
