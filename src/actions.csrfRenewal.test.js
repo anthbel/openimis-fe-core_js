@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiMiddleware } from "redux-api-middleware";
 import { applyMiddleware, createStore } from "redux";
 
-import { graphql, graphqlMutation, graphqlWithVariables } from "./actions";
+import { fetchWithCsrfToken, graphql, graphqlMutation, graphqlWithVariables } from "./actions";
+import { setPageUser, SIGNED_IN_USER_KEY } from "./helpers/signedInUser";
 import { getLocalStorage, setLocalStorage } from "./helpers/useLocalStorage";
 import reducer from "./reducer";
 
@@ -29,15 +30,25 @@ const refusal = (path) => ({
   extensions: { code: "CSRF_FAILED" },
 });
 
+const REST_URL = "/api/some_module/upload/";
+const REST_REFUSAL = { detail: "CSRF Failed: CSRF token missing or incorrect." };
+
 /**
  * A backend whose session holds one CSRF token, replaced by each getCsrfToken. It refuses a
- * query or a mutation that carries another token, on the root field and before running it.
+ * query or a mutation that carries another token, on the root field and before running it, and
+ * a REST request with a 403.
  */
 const makeServer = ({ issues = true, accepts = true, authorization } = {}) => {
   const server = { sessionToken: null, user: PAGE_USER, requests: [], ran: [] };
   const signedIn = (headers) => authorization === undefined || headers.Authorization === authorization;
 
   server.fetch = vi.fn(async (endpoint, { body, headers }) => {
+    if (endpoint === REST_URL) {
+      server.requests.push({ name: "rest", headers, body });
+      if (!accepts || headers["X-CSRFToken"] !== server.sessionToken) return json(REST_REFUSAL, 403);
+      server.ran.push("rest");
+      return json({ success: true });
+    }
     const { query } = JSON.parse(body);
     const name = ["getCsrfToken", "mutationLogs", "createRole", "user"].find((field) => query.includes(field));
     server.requests.push({ name, headers });
@@ -320,5 +331,206 @@ describe("a request refused for its CSRF token", () => {
 
     expect(server.fetch).toHaveBeenCalledTimes(1);
     expect(dialogOf(store)).toBe("Session Expired");
+  });
+});
+
+describe("a REST request sent with fetchWithCsrfToken", () => {
+  const body = new FormData();
+  body.append("file", new Blob(["a,b"]), "households.csv");
+  const send = (store) => store.dispatch(fetchWithCsrfToken(REST_URL, { method: "POST", body }));
+  const sentTokens = (server) => server.sent("rest").map((r) => r.headers["X-CSRFToken"]);
+
+  beforeEach(() => {
+    setLocalStorage("csrfToken", "ended-session-token");
+  });
+
+  afterEach(() => {
+    setPageUser(null);
+    document.cookie = "csrftoken=; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  });
+
+  it("carries the stored token and is sent once when the server accepts it", async () => {
+    const { server, store } = setup();
+    server.sessionToken = "ended-session-token";
+
+    const response = await send(store);
+
+    expect(await response.json()).toEqual({ success: true });
+    expect(server.requests).toHaveLength(1);
+    expect(sentTokens(server)).toEqual(["ended-session-token"]);
+  });
+
+  it("carries the token of the csrftoken cookie when none is stored", async () => {
+    window.localStorage.clear();
+    document.cookie = "csrftoken=cookie-token";
+    const { server, store } = setup();
+    server.sessionToken = "cookie-token";
+
+    await send(store);
+
+    expect(sentTokens(server)).toEqual(["cookie-token"]);
+  });
+
+  it("is sent once more with a new token, and runs once", async () => {
+    const { server, store } = setup();
+
+    const response = await send(store);
+
+    expect(response.status).toBe(200);
+    expect(sentTokens(server)).toEqual(["ended-session-token", "renewed-1"]);
+    expect(server.sent("rest").map((r) => r.body)).toEqual([body, body]);
+    expect(server.sent("getCsrfToken")).toHaveLength(1);
+    expect(getLocalStorage("csrfToken")).toBe("renewed-1");
+    expect(server.ran).toEqual(["rest"]);
+    expect(dialogOf(store)).toBeUndefined();
+  });
+
+  it("is sent once more with the token another tab has stored since", async () => {
+    const { server, store } = setup();
+    const answer = server.fetch.getMockImplementation();
+    server.fetch.mockImplementationOnce(async (...args) => {
+      const refused = await answer(...args);
+      server.sessionToken = "other-tab-token";
+      setLocalStorage("csrfToken", "other-tab-token");
+      return refused;
+    });
+
+    const response = await send(store);
+
+    expect(response.status).toBe(200);
+    expect(sentTokens(server)).toEqual(["ended-session-token", "other-tab-token"]);
+    expect(server.sent("getCsrfToken")).toHaveLength(0);
+  });
+
+  it("resolves the second refusal, without a third attempt", async () => {
+    const { server, store } = setup({ accepts: false });
+
+    const response = await send(store);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual(REST_REFUSAL);
+    expect(server.sent("rest")).toHaveLength(2);
+    expect(server.sent("getCsrfToken")).toHaveLength(1);
+  });
+
+  it("resolves the refusal when the server issues no new token", async () => {
+    const { server, store } = setup({ issues: false });
+
+    const response = await send(store);
+
+    expect(response.status).toBe(403);
+    expect(server.sent("rest")).toHaveLength(1);
+  });
+
+  it.each([
+    ["a missing right", 403, JSON.stringify({ detail: "You do not have permission to perform this action." })],
+    ["a refusal of the view", 403, JSON.stringify({ success: false, error: "unauthorized" })],
+    ["a page that is not JSON", 403, "<html>403 Forbidden</html>"],
+    ["an answer that only mentions the token", 400, JSON.stringify(REST_REFUSAL)],
+    ["a sign-in that has ended", 401, JSON.stringify({ detail: "INCORRECT_CREDENTIALS" })],
+  ])("resolves %s as it came, sent once", async (_, status, text) => {
+    const { server, store } = setup();
+    server.fetch.mockImplementation(async () => new Response(text, { status }));
+
+    const response = await send(store);
+
+    expect(response.status).toBe(status);
+    expect(await response.text()).toBe(text);
+    expect(server.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends nothing and resolves null once the signed-in user has changed", async () => {
+    setPageUser("1");
+    setLocalStorage(SIGNED_IN_USER_KEY, "2");
+    const { server, store } = setup();
+
+    expect(await send(store)).toBeNull();
+
+    expect(server.fetch).not.toHaveBeenCalled();
+    expect(store.getState().core.signedInUserChanged).toBe(true);
+  });
+
+  it("is not sent again, and resolves null, when another user signs in before the second attempt", async () => {
+    setPageUser("1");
+    const { server, store } = setup();
+    const answer = server.fetch.getMockImplementation();
+    server.fetch.mockImplementationOnce(async (...args) => {
+      const refused = await answer(...args);
+      server.user = "admin";
+      setLocalStorage(SIGNED_IN_USER_KEY, "2");
+      return refused;
+    });
+
+    expect(await send(store)).toBeNull();
+
+    expect(server.sent("rest")).toHaveLength(1);
+    expect(server.sent("getCsrfToken")).toHaveLength(0);
+    expect(getLocalStorage("csrfToken")).toBe("ended-session-token");
+    expect(store.getState().core.signedInUserChanged).toBe(true);
+  });
+
+  it("is not sent again when another user signs in while the new token is asked for", async () => {
+    setPageUser("1");
+    const { server, store } = setup();
+    const answer = server.fetch.getMockImplementation();
+    server.fetch.mockImplementation(async (endpoint, init) => {
+      const response = await answer(endpoint, init);
+      if (endpoint !== REST_URL && init.body.includes("getCsrfToken")) setLocalStorage(SIGNED_IN_USER_KEY, "2");
+      return response;
+    });
+
+    expect(await send(store)).toBeNull();
+
+    expect(server.sent("getCsrfToken")).toHaveLength(1);
+    expect(server.sent("rest")).toHaveLength(1);
+    expect(server.ran).toEqual([]);
+    expect(store.getState().core.signedInUserChanged).toBe(true);
+  });
+
+  it.each([
+    ["another host", "https://elsewhere.test/api/some_module/upload/"],
+    ["another host, written without a scheme", "//elsewhere.test/api/some_module/upload/"],
+    ["another application of this host", "/other_application/upload/"],
+    ["a path that leaves the API", "/api/../other_application/upload/"],
+  ])("is refused for %s, which receives nothing", async (_, url) => {
+    const { server, store } = setup();
+
+    await expect(store.dispatch(fetchWithCsrfToken(url, { method: "POST", body }))).rejects.toThrow(TypeError);
+
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+
+  it("takes the address of the API written in full", async () => {
+    const { server, store } = setup();
+    server.fetch.mockImplementation(async () => json({ success: true }));
+    const url = `${window.location.origin}/api/some_module/upload/`;
+
+    const response = await store.dispatch(fetchWithCsrfToken(url, { method: "POST", body }));
+
+    expect(response.status).toBe(200);
+    expect(server.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows no redirect to another site, on either attempt", async () => {
+    const { server, store } = setup();
+
+    await store.dispatch(fetchWithCsrfToken(REST_URL, { method: "POST", body, mode: "cors" }));
+
+    const modes = server.fetch.mock.calls.filter(([url]) => url === REST_URL).map(([, init]) => init.mode);
+    expect(modes).toEqual(["same-origin", "same-origin"]);
+  });
+
+  it("asks who is signed in with the impersonation of the page, which the request itself does not carry", async () => {
+    const { server, store } = setup();
+    store.dispatch({ type: "CORE_IMPERSONATE_USER", payload: { id: "7" } });
+
+    await send(store);
+
+    expect(server.requests.map((r) => [r.name, r.headers["X-Impersonate-User"]])).toEqual([
+      ["rest", undefined],
+      ["user", "7"],
+      ["getCsrfToken", "7"],
+      ["rest", undefined],
+    ]);
   });
 });

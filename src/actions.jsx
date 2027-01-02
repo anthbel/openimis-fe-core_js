@@ -3,6 +3,7 @@ import uuid from "lodash-uuid";
 import _ from "lodash";
 import {
   clearExpiredSession,
+  CSRF_TOKEN_MUTATION,
   formatQuery,
   formatPageQuery,
   formatPageQueryWithCount,
@@ -83,6 +84,20 @@ function getCsrfToken() {
   const csrfCookie = cookieArray.find((cookie) => cookie.startsWith(prefix));
   return csrfCookie ? csrfCookie.slice(prefix.length) : CSRF_NOT_FOUND;
 }
+
+/**
+ * The CSRF token a request is sent with. Storage holds only a token the server issued through getCsrfToken.
+ * The csrftoken cookie, which another application on the same host may set (cookies ignore the port), is read
+ * live on each request and only when nothing is stored.
+ */
+const csrfTokenToSend = () => getLocalStorage("csrfToken") ?? getCsrfToken();
+
+const requestHeaders = (csrfToken, impersonatedUser) => ({
+  "Content-Type": "application/json",
+  "X-Requested-With": "XMLHttpRequest",
+  "X-CSRFToken": csrfToken,
+  ...(impersonatedUser && { "X-Impersonate-User": decodeId(impersonatedUser.id) }),
+});
 
 export function apiHeaders() {
   let headers = {
@@ -251,6 +266,7 @@ export function graphqlWithVariables(operation, variables, type = "GRAPHQL_QUERY
         method: "POST",
         body: JSON.stringify({ query: operation, variables }),
         silent: options.silent,
+        renewsToken: options.renewsToken,
         headers: {
           ...customHeaders,
         },
@@ -416,12 +432,6 @@ export function graphqlMutation(
   };
 }
 
-const CSRF_TOKEN_MUTATION = `mutation {
-      getCsrfToken {
-        csrfToken
-      }
-    }`;
-
 function storeIssuedCsrfToken(response) {
   const csrfToken = response?.payload?.data?.getCsrfToken?.csrfToken ?? null;
   if (csrfToken) {
@@ -455,12 +465,22 @@ function renewCsrfToken(dispatch, authorization) {
   return csrfRenewal;
 }
 
-async function isRefusedForCsrfToken(body, response) {
+async function isRefusedForCsrfToken(response, init) {
   const text = await response.clone().text();
   // Spares parsing every response twice.
   if (!/csrf/i.test(text)) return false;
   try {
-    return isCsrfRefusalBeforeExecution(JSON.parse(body).query, JSON.parse(text));
+    return isCsrfRefusalBeforeExecution(JSON.parse(init.body).query, JSON.parse(text));
+  } catch {
+    return false;
+  }
+}
+
+// The REST API checks the token while it authenticates the request, before any handling, and answers this.
+async function isRestRefusedForCsrfToken(response) {
+  if (response.status !== 403) return false;
+  try {
+    return String((await response.clone().json()).detail).startsWith("CSRF Failed");
   } catch {
     return false;
   }
@@ -488,25 +508,28 @@ async function isSentByPageUser(getState, endpoint, init) {
 }
 
 /**
- * Sends a GraphQL request, and once more with a new CSRF token when the server refused the one it
- * carried before running anything. The answer to the second attempt is final. A refusal is returned
- * as is when no new token follows it or when another user is signed in, checked before a token is
- * asked for or stored: fetch() opens the session-expired flow.
+ * Sends a request, and once more with a new CSRF token when `isRefused` tells that the server refused the one it
+ * carried before doing anything. The answer to the second attempt is final. A refusal is returned as is when no
+ * new token follows it or when another user is signed in, checked before a token is asked for or stored.
+ * `graphqlRequest`, the endpoint and init of a GraphQL request with the same credentials, serves that check for a
+ * request that is not a GraphQL one.
  */
-const sendRenewingCsrfToken = (dispatch, getState) => async (endpoint, init) => {
-  const response = await window.fetch(endpoint, init);
-  if (!(await isRefusedForCsrfToken(init.body, response))) return response;
-  if (!(await isSentByPageUser(getState, endpoint, init))) return response;
+const sendRenewingCsrfToken =
+  (dispatch, getState, { isRefused = isRefusedForCsrfToken, graphqlRequest } = {}) =>
+  async (endpoint, init) => {
+    const response = await window.fetch(endpoint, init);
+    if (!(await isRefused(response, init))) return response;
+    if (!(await isSentByPageUser(getState, ...(graphqlRequest ?? [endpoint, init])))) return response;
 
-  // Another request may have renewed the token since this one was sent.
-  const stored = getLocalStorage("csrfToken");
-  const csrfToken =
-    stored && stored !== init.headers["X-CSRFToken"]
-      ? stored
-      : await renewCsrfToken(dispatch, init.headers.Authorization);
-  if (!csrfToken || !isPageUserSignedIn()) return response;
-  return window.fetch(endpoint, { ...init, headers: { ...init.headers, "X-CSRFToken": csrfToken } });
-};
+    // Another request may have renewed the token since this one was sent.
+    const stored = getLocalStorage("csrfToken");
+    const csrfToken =
+      stored && stored !== init.headers["X-CSRFToken"]
+        ? stored
+        : await renewCsrfToken(dispatch, init.headers.Authorization);
+    if (!csrfToken || !isPageUserSignedIn()) return response;
+    return window.fetch(endpoint, { ...init, headers: { ...init.headers, "X-CSRFToken": csrfToken } });
+  };
 
 /**
  * Opens the reload prompt when the user of the page is no longer the one signed in to the browser, closes it
@@ -539,16 +562,50 @@ export function stopForChangedUser() {
       : null;
 }
 
+const isOwnApi = (url) => {
+  const { origin, pathname } = new URL(url, window.location.href);
+  return origin === window.location.origin && pathname.startsWith(`${baseApiUrl}/`);
+};
+
+/**
+ * `window.fetch(url, init)` for a REST request to this site's API that changes something, such as a file upload:
+ * it carries the CSRF token, and is sent once more with a new one when the server refused that one. To dispatch.
+ * `init.headers` is a plain object. Resolves to the Response, or to null when the signed-in user has changed: the
+ * server has then done nothing with the request, and the reload prompt is open. Rejects as `window.fetch` does,
+ * and with a TypeError, nothing sent, for an address outside the API.
+ */
+export function fetchWithCsrfToken(url, init = {}) {
+  return async (dispatch, getState) => {
+    if (!isOwnApi(url)) throw new TypeError("Not an address of this site's API");
+    if (dispatch(stopForChangedUser())) return null;
+
+    const csrfToken = csrfTokenToSend();
+    const send = sendRenewingCsrfToken(dispatch, getState, {
+      isRefused: isRestRefusedForCsrfToken,
+      graphqlRequest: [
+        `${baseApiUrl}/graphql`,
+        { method: "POST", headers: requestHeaders(csrfToken, getState().core?.impersonatedUser) },
+      ],
+    });
+    const response = await send(url, {
+      ...init,
+      // A redirect to another site would take the token with it.
+      mode: "same-origin",
+      headers: { ...init.headers, ...(csrfToken && { "X-CSRFToken": csrfToken }) },
+    });
+    // The check before a second attempt may have found another user signed in.
+    if ((await isRestRefusedForCsrfToken(response)) && dispatch(checkSignedInUser())) return null;
+    return response;
+  };
+}
+
 export function fetch(config) {
   // `silent` requests own their 401 handling: no dialog and no cleanup here, so
   // the caller (boot probe) can still refresh. Must not reach the RSAA action.
-  const { silent, ...rsaaConfig } = config;
-  const renewsCsrfToken = !silent && config.endpoint === `${baseApiUrl}/graphql`;
+  const { silent, renewsToken = !silent, ...rsaaConfig } = config;
+  const renewsCsrfToken = renewsToken && config.endpoint === `${baseApiUrl}/graphql`;
 
-  // Storage holds only a token the server issued through getCsrfToken. The csrftoken
-  // cookie, which another application on the same host may set (cookies ignore the
-  // port), is read live on each request and only when nothing is stored.
-  const csrfToken = getLocalStorage("csrfToken") ?? getCsrfToken();
+  const csrfToken = csrfTokenToSend();
 
   return async (dispatch, getState) => {
     if (!silent) {
@@ -565,13 +622,7 @@ export function fetch(config) {
         [RSAA]: {
           ...(renewsCsrfToken && { fetch: sendRenewingCsrfToken(dispatch, getState) }),
           ...rsaaConfig,
-          headers: {
-            "Content-Type": "application/json",
-            "X-Requested-With": "XMLHttpRequest",
-            "X-CSRFToken": csrfToken,
-            ...(impersonatedUser && { "X-Impersonate-User": decodeId(impersonatedUser.id) }),
-            ...rsaaConfig.headers,
-          },
+          headers: { ...requestHeaders(csrfToken, impersonatedUser), ...rsaaConfig.headers },
         },
       });
 
@@ -873,13 +924,15 @@ export function logout() {
       return true;
     }
     // Silent: a 401 or CSRF failure here must not raise the session-expired
-    // dialog, whose confirmation calls straight back into logout.
+    // dialog, whose confirmation calls straight back into logout. A request refused
+    // for its CSRF token is still sent once more with a new one.
     const response = await dispatch(
-      graphqlWithVariables(mutation, {}, "CORE_AUTH_LOGOUT_MUTATION", {}, {}, { silent: true }),
+      graphqlWithVariables(mutation, {}, "CORE_AUTH_LOGOUT_MUTATION", {}, {}, { silent: true, renewsToken: true }),
     );
-    const succeeded = Boolean(
-      !response?.error && !response?.payload?.errors?.length && response?.payload?.data?.logout?.success,
-    );
+    // A user who signed in meanwhile keeps their session: there is nothing to warn about.
+    const succeeded =
+      isAnotherUserSignedIn() ||
+      Boolean(!response?.error && !response?.payload?.errors?.length && response?.payload?.data?.logout?.success);
 
     // The local state is cleared either way: leaving the app looking signed in
     // after a failed logout is worse than clearing it. Callers get the flag so

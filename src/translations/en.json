@@ -265,6 +265,8 @@
   "roleManagement.deleteButton.buttonText": "Delete",
   "input.maxLengthReached": "You have reached the maximum number of characters allowed for this field ({max})",
   "core.confirmSelect": "Confirm",
+  "core.logoutIncomplete.title": "Sign-out not confirmed",
+  "core.logoutIncomplete.message": "The server did not confirm the sign-out: reloading the page may open your account again. If other people use this computer, delete the cookies of this site.",
   "core.signedInUserChanged.title": "The signed-in user has changed",
   "core.signedInUserChanged.message": "You signed out or signed in as another user in another tab. This page no longer sends anything. Reload it? Changes that are not saved will be lost."
 }

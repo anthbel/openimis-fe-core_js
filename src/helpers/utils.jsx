@@ -285,7 +285,7 @@ export const isUnauthenticatedRoute = () => {
 };
 
 export const redirectToLogin = async () => {
-  await clearExpiredSession();
+  await clearExpiredSession({ signOut: true });
 
   if (isUnauthenticatedRoute()) {
     return;
@@ -315,16 +315,15 @@ export const handleBootLogout = () => {
  * The order matters: the request headers carry the stored csrfToken, so clearing
  * storage first would strip the logout request of its own CSRF token. Storage is
  * wiped in `finally` so a failing request still leaves nothing behind. The storage
- * of another user, signed in from another tab, is left alone.
+ * of another user, signed in from another tab before or during the request, is left alone.
  *
  * Resolves to true when the server confirmed the logout.
  */
 export const onLogout = async (dispatch) => {
-  const keepsStorage = isAnotherUserSignedIn();
   try {
     return await dispatch(logout());
   } finally {
-    if (!keepsStorage) clearLocalStorage();
+    if (!isAnotherUserSignedIn()) clearLocalStorage();
   }
 };
 
