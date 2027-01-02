@@ -101,6 +101,11 @@ export function createUser(mm, user, clientMutationLabel) {
       createUser(input: $input) {
         clientMutationId
         internalId
+        status
+        success
+        error
+        message
+        metadata
       }
     }
   `,
@@ -123,6 +128,11 @@ export function updateUser(mm, user, clientMutationLabel) {
       updateUser(input: $input) {
         clientMutationId
         internalId
+        status
+        success
+        error
+        message
+        metadata
       }
     }
   `,
