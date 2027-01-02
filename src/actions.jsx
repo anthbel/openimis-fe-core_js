@@ -22,6 +22,7 @@ import {
   getSignedInUser,
   isAnotherUserSignedIn,
   isPageUserSignedIn,
+  recordSignedInUser,
   setPageUser,
 } from "./helpers/signedInUser";
 import { MUTATION_ERROR, MUTATION_SUCCESS } from "./helpers/mutations";
@@ -467,14 +468,20 @@ async function isRefusedForCsrfToken(body, response) {
 
 /**
  * Whether the credentials a request travels with still identify the user of the page: another user
- * may have signed in from another tab. False when the server does not answer or the page has no user.
+ * may have signed in from another tab or outside the frontend. The page is stopped when the server
+ * names another user. False too when the server does not answer or the page has no user.
  */
 async function isSentByPageUser(getState, endpoint, init) {
   const username = getState().core?.user?.username;
   if (!username || !isPageUserSignedIn()) return false;
   try {
-    const response = await window.fetch(endpoint, { ...init, body: JSON.stringify({ query: "{ user { username } }" }) });
-    return (await response.json()).data?.user?.username === username;
+    const body = JSON.stringify({ query: "{ user { id username } }" });
+    const response = await window.fetch(endpoint, { ...init, body });
+    const user = (await response.json()).data?.user;
+    if (user?.username === username) return true;
+    // An impersonated user is not the one signed in.
+    if (user && !init.headers["X-Impersonate-User"]) recordSignedInUser(decodeId(user.id));
+    return false;
   } catch {
     return false;
   }
