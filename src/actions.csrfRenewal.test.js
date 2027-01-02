@@ -469,6 +469,57 @@ describe("a REST request sent with fetchWithCsrfToken", () => {
     expect(store.getState().core.signedInUserChanged).toBe(true);
   });
 
+  it("is not sent again when another user signs in while the new token is asked for", async () => {
+    setPageUser("1");
+    const { server, store } = setup();
+    const answer = server.fetch.getMockImplementation();
+    server.fetch.mockImplementation(async (endpoint, init) => {
+      const response = await answer(endpoint, init);
+      if (endpoint !== REST_URL && init.body.includes("getCsrfToken")) setLocalStorage(SIGNED_IN_USER_KEY, "2");
+      return response;
+    });
+
+    expect(await send(store)).toBeNull();
+
+    expect(server.sent("getCsrfToken")).toHaveLength(1);
+    expect(server.sent("rest")).toHaveLength(1);
+    expect(server.ran).toEqual([]);
+    expect(store.getState().core.signedInUserChanged).toBe(true);
+  });
+
+  it.each([
+    ["another host", "https://elsewhere.test/api/some_module/upload/"],
+    ["another host, written without a scheme", "//elsewhere.test/api/some_module/upload/"],
+    ["another application of this host", "/other_application/upload/"],
+    ["a path that leaves the API", "/api/../other_application/upload/"],
+  ])("is refused for %s, which receives nothing", async (_, url) => {
+    const { server, store } = setup();
+
+    await expect(store.dispatch(fetchWithCsrfToken(url, { method: "POST", body }))).rejects.toThrow(TypeError);
+
+    expect(server.fetch).not.toHaveBeenCalled();
+  });
+
+  it("takes the address of the API written in full", async () => {
+    const { server, store } = setup();
+    server.fetch.mockImplementation(async () => json({ success: true }));
+    const url = `${window.location.origin}/api/some_module/upload/`;
+
+    const response = await store.dispatch(fetchWithCsrfToken(url, { method: "POST", body }));
+
+    expect(response.status).toBe(200);
+    expect(server.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows no redirect to another site, on either attempt", async () => {
+    const { server, store } = setup();
+
+    await store.dispatch(fetchWithCsrfToken(REST_URL, { method: "POST", body, mode: "cors" }));
+
+    const modes = server.fetch.mock.calls.filter(([url]) => url === REST_URL).map(([, init]) => init.mode);
+    expect(modes).toEqual(["same-origin", "same-origin"]);
+  });
+
   it("asks who is signed in with the impersonation of the page, which the request itself does not carry", async () => {
     const { server, store } = setup();
     store.dispatch({ type: "CORE_IMPERSONATE_USER", payload: { id: "7" } });

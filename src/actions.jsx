@@ -562,14 +562,21 @@ export function stopForChangedUser() {
       : null;
 }
 
+const isOwnApi = (url) => {
+  const { origin, pathname } = new URL(url, window.location.href);
+  return origin === window.location.origin && pathname.startsWith(`${baseApiUrl}/`);
+};
+
 /**
- * `window.fetch(url, init)` for a REST request that changes something, such as a file upload: it carries the CSRF
- * token, and is sent once more with a new one when the server refused that one. To dispatch. `init.headers` is a
- * plain object. Resolves to the Response, or to null when the signed-in user has changed: the server has then
- * done nothing with the request, and the reload prompt is open. Rejects as `window.fetch` does.
+ * `window.fetch(url, init)` for a REST request to this site's API that changes something, such as a file upload:
+ * it carries the CSRF token, and is sent once more with a new one when the server refused that one. To dispatch.
+ * `init.headers` is a plain object. Resolves to the Response, or to null when the signed-in user has changed: the
+ * server has then done nothing with the request, and the reload prompt is open. Rejects as `window.fetch` does,
+ * and with a TypeError, nothing sent, for an address outside the API.
  */
 export function fetchWithCsrfToken(url, init = {}) {
   return async (dispatch, getState) => {
+    if (!isOwnApi(url)) throw new TypeError("Not an address of this site's API");
     if (dispatch(stopForChangedUser())) return null;
 
     const csrfToken = csrfTokenToSend();
@@ -582,6 +589,8 @@ export function fetchWithCsrfToken(url, init = {}) {
     });
     const response = await send(url, {
       ...init,
+      // A redirect to another site would take the token with it.
+      mode: "same-origin",
       headers: { ...init.headers, ...(csrfToken && { "X-CSRFToken": csrfToken }) },
     });
     // The check before a second attempt may have found another user signed in.
